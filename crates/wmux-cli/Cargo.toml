@@ -13,7 +13,7 @@ tokio.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 serde.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+url = "2"
 sha2 = "0.10"
 semver = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
@@ -31,6 +31,7 @@ wmux-security.workspace = true
 fs2 = "0.4"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_Security","Win32_System_Threading","Win32_System_JobObjects"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_Security","Win32_System_Threading","Win32_System_JobObjects","Win32_Networking_WinHttp"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }

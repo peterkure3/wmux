@@ -1,4 +1,5 @@
 //! Downloads only native Rust release assets, never the legacy Go archives.
+mod http;
 use anyhow::{Context, Result, bail, ensure};
 use semver::Version;
 use serde::Deserialize;
@@ -7,7 +8,6 @@ use std::{
     fs,
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 const API: &str = "https://api.github.com/repos/peterkure3/wmux/releases";
@@ -46,7 +46,7 @@ impl Release {
             self.tag_name
         );
         let asset = matching[0];
-        let url = reqwest::Url::parse(&asset.browser_download_url)?;
+        let url = url::Url::parse(&asset.browser_download_url)?;
         ensure!(
             url.scheme() == "https"
                 && url.host_str() == Some("github.com")
@@ -79,23 +79,6 @@ fn platform() -> Result<Platform> {
         binaries: super::names(),
     })
 }
-fn download(client: &reqwest::blocking::Client, url: &str, limit: u64) -> Result<Vec<u8>> {
-    let response = client
-        .get(url)
-        .send()
-        .context("cannot reach GitHub")?
-        .error_for_status()?;
-    if let Some(size) = response.content_length() {
-        ensure!(size <= limit, "GitHub response exceeds the download limit");
-    }
-    let mut bytes = Vec::new();
-    response.take(limit + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= limit,
-        "GitHub response exceeds the download limit"
-    );
-    Ok(bytes)
-}
 fn latest(releases: Vec<Release>) -> Result<Option<Release>> {
     let mut best: Option<(Version, Release)> = None;
     for release in releases.into_iter().filter(Release::native) {
@@ -111,7 +94,7 @@ fn resolve(
     get: &mut impl FnMut(&str, u64) -> Result<Vec<u8>>,
 ) -> Result<Release> {
     if let Some(tag) = tag.filter(|tag| *tag != "latest") {
-        let mut url = reqwest::Url::parse(&format!("{API}/tags/"))?;
+        let mut url = url::Url::parse(&format!("{API}/tags/"))?;
         url.path_segments_mut()
             .map_err(|_| anyhow::anyhow!("invalid release URL"))?
             .pop_if_empty()
@@ -233,18 +216,13 @@ fn extract(archive: &[u8], platform: &Platform, directory: &Path) -> Result<()> 
 }
 pub(super) fn fetch(tag: Option<&str>, directory: &Path) -> Result<Option<(PathBuf, String)>> {
     let platform = platform()?;
-    let client = reqwest::blocking::Client::builder()
-        .https_only(true)
-        .user_agent(concat!("wmux/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(180))
-        .build()?;
+    let client = http::Client::new()?;
     fetch_with(
         tag,
         directory,
         &platform,
         Version::parse(env!("CARGO_PKG_VERSION"))?,
-        |url, limit| download(&client, url, limit),
+        |url, limit| client.get(url, limit),
     )
 }
 fn fetch_with(
