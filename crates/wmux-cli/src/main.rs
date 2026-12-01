@@ -38,7 +38,7 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Build and install the current Rust version, or install a local binary pair.
+    /// Download and install the latest native binaries from GitHub Releases.
     Update(update::Options),
     New {
         name: String,

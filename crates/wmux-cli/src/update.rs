@@ -1,4 +1,5 @@
-//! Source/local updates for the Rust pair. Published v* archives are still Go.
+//! Native GitHub release updates, with explicit local build/install options.
+mod release;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use std::{
@@ -11,15 +12,18 @@ use wmux_ipc::{Reply, Request};
 
 #[derive(Args)]
 pub struct Options {
-    /// Source checkout; defaults to WMUX_REPO, the current checkout, or a fresh clone.
-    #[arg(long, conflicts_with = "bin_dir")]
+    /// Build this source checkout instead of downloading a GitHub release.
+    #[arg(long, conflicts_with_all = ["bin_dir", "release"])]
     repo: Option<PathBuf>,
     /// Build local source without pulling (requires a checkout).
-    #[arg(long, conflicts_with = "bin_dir")]
+    #[arg(long, requires = "repo")]
     no_pull: bool,
     /// Install an already verified native Rust wmux/wmuxd pair instead of building.
     #[arg(long)]
     bin_dir: Option<PathBuf>,
+    /// GitHub release tag; defaults to the latest native Rust release (including previews).
+    #[arg(long, conflicts_with = "bin_dir")]
+    release: Option<String>,
     /// Stop the running daemon even when this terminates live pane processes.
     #[arg(long)]
     kill_sessions: bool,
@@ -89,63 +93,32 @@ async fn binary_version(executable: &Path, probe_home: &Path) -> Result<String> 
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 fn build(options: &Options, scratch: &Path) -> Result<PathBuf> {
-    let discovered = std::env::current_dir()?
-        .ancestors()
-        .find(|p| is_checkout(p))
-        .map(Path::to_owned);
-    let repo = if let Some(path) = options
+    let repo = options
         .repo
-        .clone()
-        .or_else(|| {
-            std::env::var_os("WMUX_REPO")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-        })
-        .or(discovered)
-    {
+        .as_ref()
+        .context("source builds require --repo")?;
+    ensure!(
+        is_checkout(repo),
+        "{} is not a Rust wmux checkout",
+        repo.display()
+    );
+    if !options.no_pull {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["status", "--porcelain"])
+            .output()?;
         ensure!(
-            is_checkout(&path),
-            "{} is not a Rust wmux checkout",
-            path.display()
+            output.status.success() && output.stdout.is_empty(),
+            "checkout must be clean before pulling; use --no-pull to build local changes"
         );
-        if !options.no_pull {
-            let output = Command::new("git")
-                .arg("-C")
-                .arg(&path)
-                .args(["status", "--porcelain"])
-                .output()?;
-            ensure!(
-                output.status.success() && output.stdout.is_empty(),
-                "checkout must be clean before pulling; use --no-pull to build local changes"
-            );
-            run_command(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&path)
-                    .args(["pull", "--ff-only"]),
-            )?;
-        }
-        path
-    } else {
-        ensure!(
-            !options.no_pull,
-            "--no-pull requires --repo, WMUX_REPO or a current checkout"
-        );
-        let path = scratch.join("source");
         run_command(
             Command::new("git")
-                .args([
-                    "clone",
-                    "--depth",
-                    "1",
-                    "--branch",
-                    "main",
-                    "https://github.com/peterkure3/wmux.git",
-                ])
-                .arg(&path),
+                .arg("-C")
+                .arg(repo)
+                .args(["pull", "--ff-only"]),
         )?;
-        path
-    };
+    }
     let target = scratch.join("target");
     eprintln!("wmux update: building Rust binaries (requires Cargo and native build tools)");
     run_command(
@@ -218,10 +191,20 @@ pub async fn run(home: &Path, options: Options) -> Result<()> {
     let executable = fs::canonicalize(executable)?;
     let destination = executable.parent().context("missing install directory")?;
     let work = Scratch::new(&std::env::temp_dir())?;
-    let source = if let Some(path) = &options.bin_dir {
-        fs::canonicalize(path)?
+    let (source, expected_version) = if let Some(path) = &options.bin_dir {
+        (fs::canonicalize(path)?, None)
+    } else if options.repo.is_some() {
+        (build(&options, &work.0)?, None)
     } else {
-        build(&options, &work.0)?
+        let directory = work.0.join("release");
+        let tag = options.release.clone();
+        let package =
+            tokio::task::spawn_blocking(move || release::fetch(tag.as_deref(), &directory))
+                .await??;
+        let Some((path, version)) = package else {
+            return Ok(());
+        };
+        (path, Some(format!("wmux {version}")))
     };
     let scratch = Scratch::new(destination).context("installation directory must be writable")?;
     let stage = scratch.0.join("stage");
@@ -240,6 +223,12 @@ pub async fn run(home: &Path, options: Options) -> Result<()> {
     }
     let probe_home = scratch.0.join("version-probe");
     let version = binary_version(&stage.join(names()[0]), &probe_home).await?;
+    if let Some(expected) = expected_version {
+        ensure!(
+            version == expected,
+            "release version mismatch: expected {expected}, got {version}; binaries unchanged"
+        );
+    }
     ensure!(
         version.starts_with("wmux "),
         "source must contain a native Rust wmux binary"
@@ -312,6 +301,20 @@ pub async fn run(home: &Path, options: Options) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn defaults_to_github_and_requires_explicit_local_build_options() {
+        use clap::Parser;
+        let parsed = crate::Cli::try_parse_from(["wmux", "update"]).unwrap();
+        let Some(crate::Command::Update(options)) = parsed.command else {
+            panic!()
+        };
+        assert!(options.repo.is_none() && options.bin_dir.is_none() && options.release.is_none());
+        assert!(crate::Cli::try_parse_from(["wmux", "update", "--no-pull"]).is_err());
+        assert!(
+            crate::Cli::try_parse_from(["wmux", "update", "--repo", ".", "--release", "latest"])
+                .is_err()
+        );
+    }
     #[test]
     fn replaces_both_binaries_and_preserves_backups() {
         let scratch = Scratch::new(&std::env::temp_dir()).unwrap();

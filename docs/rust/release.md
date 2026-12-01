@@ -1,6 +1,6 @@
 # Release procedure
 
-Rust 0.3.0 is an implementation milestone, not a declared production release.
+Rust 0.3.x is a preview implementation milestone, not a production-complete release.
 Do not publish merely because binaries compile.
 
 1. Run native Windows x86_64 and Linux x86_64 tests, Clippy, formatting, doctor,
@@ -18,3 +18,10 @@ The Rust CI workflow uploads reviewable artifacts and never publishes a release.
 Existing v* tag automation remains the legacy Go release workflow. Do not use
 a Go release tag to imply Rust release acceptance. Windows signing and Linux
 distribution packages are not configured.
+
+Native preview releases use `rust-vVERSION` tags and the archives/checksums from
+`scripts/package-rust.py`. Upload each supported platform's archive and its
+matching `.sha256` sidecar together. The native updater selects the newest
+published native version, including preview releases, and excludes drafts and
+Go archives. Draft releases may be prepared for review; publication still
+requires explicit authorization. A draft cannot satisfy a public update request.
