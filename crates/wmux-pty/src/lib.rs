@@ -42,7 +42,7 @@ impl Pty {
         let pair = portable_pty::native_pty_system().openpty(size(80, 24)?)?;
         let mut cmd = CommandBuilder::new(&command[0]);
         cmd.args(&command[1..]);
-        cmd.cwd(cwd);
+        cmd.cwd(wmux_core::paths::shell_path(std::path::Path::new(cwd)));
         if let Some(names) = &config.forward_env {
             cmd.env_clear();
             for name in names {

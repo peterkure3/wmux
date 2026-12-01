@@ -2,6 +2,7 @@ mod approval;
 mod background;
 mod compat;
 mod hooks;
+mod update;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use std::{
@@ -37,6 +38,8 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Build and install the current Rust version, or install a local binary pair.
+    Update(update::Options),
     New {
         name: String,
         #[arg(long, default_value = ".")]
@@ -383,6 +386,7 @@ async fn execute(cli: Cli) -> Result<()> {
     };
     let config = Config::load(&home)?;
     match cli.command {
+        Some(Command::Update(options)) => update::run(&home, options).await?,
         Some(Command::Legacy { args }) => {
             let mut forward = vec![std::ffi::OsString::from("legacy")];
             forward.extend(args);
@@ -424,18 +428,54 @@ async fn execute(cli: Cli) -> Result<()> {
         None => {
             start(&home).await?;
             let s = snapshot(&home).await?;
-            if s.state.workspaces.is_empty() {
-                wmux_ipc::call(
+            let active = if let Some(w) = s.state.workspaces.values().find(|w| {
+                w.panes
+                    .values()
+                    .any(|p| p.state == wmux_core::ProcessState::Running)
+            }) {
+                if let Some(p) = w
+                    .panes
+                    .values()
+                    .find(|p| p.state == wmux_core::ProcessState::Running)
+                    && w.focused.as_ref() != Some(&p.id)
+                    && !w
+                        .focused
+                        .as_ref()
+                        .and_then(|id| w.panes.get(id))
+                        .is_some_and(|p| p.state == wmux_core::ProcessState::Running)
+                {
+                    wmux_ipc::call(
+                        &home,
+                        Request::Focus {
+                            workspace: w.id.clone(),
+                            pane: p.id.clone(),
+                        },
+                    )
+                    .await?;
+                }
+                w.id.clone()
+            } else {
+                let mut name = config.default_workspace.clone();
+                let mut suffix = 2;
+                while s.state.workspaces.values().any(|w| w.name == name) {
+                    name = format!("{}-{suffix}", config.default_workspace);
+                    suffix += 1;
+                }
+                let Reply::Created(id) = wmux_ipc::call(
                     &home,
                     Request::New {
-                        name: config.default_workspace.clone(),
+                        name,
                         cwd: std::env::current_dir()?.to_string_lossy().into(),
                         command: vec![],
                     },
                 )
-                .await?;
-            }
-            wmux_tui::run(home, config, None, false).await?;
+                .await?
+                else {
+                    bail!("invalid workspace creation response")
+                };
+                id
+            };
+            wmux_tui::run(home, config, Some(active), false).await?;
         }
         Some(Command::New {
             name,

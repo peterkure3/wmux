@@ -154,7 +154,7 @@ impl Actor {
             ensure!(w.panes.contains_key(target), "split target not found");
         }
         let pane = id();
-        let cwd = w.cwd.clone();
+        let cwd = wmux_core::paths::shell_path(std::path::Path::new(&w.cwd));
         let pty = wmux_pty::Pty::spawn(
             pane.clone(),
             &command,
@@ -316,10 +316,9 @@ impl Actor {
                     !self.state.workspaces.values().any(|w| w.name == name),
                     "workspace already exists"
                 );
-                let cwd = std::fs::canonicalize(cwd)
-                    .context("invalid workspace directory")?
-                    .to_string_lossy()
-                    .into_owned();
+                let cwd = wmux_core::paths::shell_path(
+                    &std::fs::canonicalize(cwd).context("invalid workspace directory")?,
+                );
                 let key = id();
                 self.state.workspaces.insert(
                     key.clone(),

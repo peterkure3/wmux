@@ -1,5 +1,14 @@
 #[tokio::main(worker_threads = 2)]
 async fn main() -> anyhow::Result<()> {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if args.len() == 1 && args[0] == "--version" {
+        println!("wmuxd {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    anyhow::ensure!(
+        args.is_empty(),
+        "wmuxd accepts only --version; configure it with WMUX_HOME"
+    );
     let home = wmux_core::config::home();
     wmux_security::private_dir(&home)?;
     let config = wmux_core::config::Config::load(&home)?;

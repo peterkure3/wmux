@@ -1,5 +1,6 @@
 pub mod config;
 pub mod layout;
+pub mod paths;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

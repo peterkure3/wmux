@@ -1,0 +1,20 @@
+ ◈ wmux  0.3.1  /  1 processes · 0 agents  ● attached
+ WORKSPACES              │  1 path-check  +
+                         │┌─ powershell.exe · Running ─────────────────────────────────────────────────────────────────┐
+ ● path-check            ││PS D:\Github\wmux>                                                                          │
+   1 panes · 0 notices   ││                                                                                            │
+                         ││                                                                                            │
+ RECENT ACTIVITY         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         ││                                                                                            │
+                         │└────────────────────────────────────────────────────────────────────────────────────────────┘
+ INSERT  path-check    Ctrl+B commands · Tab focus · ? help

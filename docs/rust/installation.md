@@ -56,3 +56,9 @@ first. Installers preserve files and do not silently kill running daemons.
 
 See verification.md for native test platforms, screenshots and measured limits.
 The original install/ scripts continue to install published Go releases.
+
+Update the installed Rust pair with `wmux update`. To build a local checkout
+as-is, use `wmux update --repo /path/to/wmux --no-pull`. To install a verified
+native archive, use `wmux update --bin-dir /path/to/extracted/binaries`.
+Finish live sessions first; `--kill-sessions` explicitly allows terminating
+them. See cli.md for build prerequisites, daemon handling and backups.

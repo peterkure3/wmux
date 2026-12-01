@@ -345,6 +345,7 @@ pub async fn run(
                 for (id,r) in &rects {
                     let size=(r.width.saturating_sub(2).clamp(1,400),r.height.saturating_sub(2).clamp(1,150));
                     if sizes.get(id)!=Some(&size)&&app.snapshot.screens.contains_key(id)
+                        &&app.workspace().and_then(|w|w.panes.get(id)).is_some_and(|p|p.state==wmux_core::ProcessState::Running)
                         && tx.try_send(Request::Resize{pane:id.clone(),cols:size.0,rows:size.1}).is_ok(){sizes.insert(id.clone(),size);}
                 }
             }

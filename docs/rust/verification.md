@@ -1,5 +1,32 @@
 # Verification report - 2026-11-19
 
+## Startup and updater checks — 2026-12-01
+
+The startup/path/update changes passed `cargo build --workspace --locked`,
+`cargo test --workspace --locked`, `cargo fmt --all -- --check`, and
+`cargo clippy --workspace --all-targets --locked -- -D warnings` on Windows
+x86_64. The full suite contains 30 tests; the two real-process recovery/update
+tests were rerun after the final updater environment handling change.
+
+Linux x86_64 passed the build and all 28 tests in the cached
+`rust:1.99-bookworm` Docker environment with networking disabled, a read-only
+source mount and cached dependencies. Clippy also passed with warnings denied.
+These checks use real Bash PTYs.
+
+Regression coverage includes bare startup with four default PowerShell panes,
+survival after UI exit, warm reuse, a new default workspace after daemon
+restart, plain PowerShell prompts, drive/UNC/extended path handling, live-session
+update refusal, replacing a running client, restarting the updated daemon, and
+rolling back both binaries when Windows denies the daemon replacement.
+
+[Windows terminal capture](../screenshots/wmux-windows-plain-path.txt) shows the
+live daemon screen rendered at 120 by 20 cells, including `PS D:\Github\wmux>`.
+It is a text capture of the shared Ratatui view, not a desktop screenshot.
+The capture daemon was isolated and stopped afterward. No existing user
+sessions were stopped and no public release was published.
+
+The earlier verification report below describes the previously installed build.
+
 The tested source is [d807c4d](https://github.com/peterkure3/wmux/commit/d807c4dc50447e0009eefae7d1e45831883fdf40).
 It is installed as the default Windows WMUX 0.3.1. This is a usable migration
 milestone, **not a production-complete release**; [remaining gates](limitations.md)

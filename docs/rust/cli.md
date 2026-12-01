@@ -10,6 +10,8 @@ wmux attach [WORKSPACE] [--read-only]
 wmux list | status | doctor | config
 wmux kill-session WORKSPACE [--force]
 wmux daemon start | stop --force
+wmux update [--repo PATH] [--no-pull] [--kill-sessions]
+wmux update --bin-dir PATH [--kill-sessions]
 wmux pane list [-w WORKSPACE]
 wmux pane split-horizontal|split-vertical [-w WORKSPACE] [--pane ID] [-- COMMAND...]
 wmux pane close [-w WORKSPACE] [--pane ID] --force
@@ -44,6 +46,28 @@ New/attach use the full-screen UI unless new --detach is supplied. wmux detach
 prints how to detach the current UI; a separate process cannot detach another
 terminal client. Output from capture is text from the same Ratatui rendering
 path and live daemon cells; it is not advertised as a screenshot.
+
+Bare `wmux` selects a workspace with running processes and focuses a running
+pane. When every saved workspace has exited or disconnected, it creates a new
+workspace using the configured default layout. Existing workspaces remain
+available for inspection; recovery names use `workspace-2`, `workspace-3`, etc.
+
+`wmux update` updates the Rust pair beside the running executable. It uses
+`--repo`, `WMUX_REPO`, or the current checkout; otherwise it clones the project's
+GitHub `main` branch. Source updates require Git, Cargo and native build tools.
+An existing checkout must be clean before `git pull --ff-only`; `--no-pull`
+builds local changes without pulling. `--bin-dir` installs an already verified
+native binary pair without Git, Cargo or network access. Verify downloaded
+archive checksums before using this option. This command does not consume the
+legacy Go release archives; `wmux legacy update` continues to update Go only.
+
+Both replacements are staged before installation. The selected daemon is
+inspected and stopped before swapping; live processes cause refusal unless
+`--kill-sessions` explicitly permits their termination. A previously running
+daemon is restarted afterward. A failed swap restores the original pair, and
+successful updates retain uniquely named `*.old.*` backups in the installation
+directory. Other state directories selected with `--home` must be stopped
+before upgrading their shared binaries too. Reopen the UI after updating.
 
 Errors print to stderr and exit nonzero. Approval request exits zero only for
 an explicit approved decision, and never executes the operation itself.

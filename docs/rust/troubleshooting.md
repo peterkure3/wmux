@@ -1,5 +1,15 @@
 # Troubleshooting
 
+If a saved pane reports `Process is not connected` or an earlier process exit,
+its shell is no longer alive. Bare `wmux` opens a fresh default workspace when
+all saved processes have stopped, and keeps the old metadata for inspection.
+`wmux attach NAME` still selects that exact saved workspace. An OS termination
+code is retained as reported; recovery does not treat a failed process as live.
+
+Windows working directories use ordinary `D:\path` or UNC syntax when possible,
+so the default PowerShell prompt does not include `Microsoft.PowerShell.Core`
+and `\\?\`. Long paths and names requiring extended syntax retain that syntax.
+
 Start with wmux doctor. It reports platform, host input mode, shell/agent
 availability, configuration, IPC connectivity and an actual PTY spawn/output/
 resize/termination check. Absence of TERM on Windows is normal. Run the UI in

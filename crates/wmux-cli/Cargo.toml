@@ -21,6 +21,7 @@ wmux-agents.workspace = true
 wmux-git.workspace = true
 wmux-terminal.workspace = true
 wmux-security.workspace = true
+fs2 = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_Security","Win32_System_Threading","Win32_System_JobObjects"] }
