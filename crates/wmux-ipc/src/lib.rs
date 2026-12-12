@@ -2,10 +2,11 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, path::Path};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use wmux_core::{AgentActivity, State, Task, layout::Axis};
+use wmux_core::{AgentActivity, ProcessState, State, Task, layout::Axis};
 use wmux_terminal::Screen;
 pub const VERSION: u16 = 2;
 pub const MAX_FRAME: usize = 32 * 1024 * 1024;
+pub const MAX_PANE_READ_LINES: u16 = 200;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Request {
@@ -22,7 +23,16 @@ pub enum Request {
         scrollback: BTreeMap<String, usize>,
     },
     Subscribe,
+    InspectPane {
+        pane: String,
+        lines: Option<u16>,
+    },
     New {
+        name: String,
+        cwd: String,
+        command: Vec<String>,
+    },
+    EnsureWorkspace {
         name: String,
         cwd: String,
         command: Vec<String>,
@@ -119,8 +129,21 @@ pub enum Reply {
     Search(Option<usize>),
     Ok,
     Created(String),
+    WorkspaceEnsured { workspace_id: String, created: bool },
     Snapshot(Snapshot),
+    PaneInspection(PaneInspection),
     Task(Task),
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaneInspection {
+    pub workspace_id: String,
+    pub pane_id: String,
+    pub state: ProcessState,
+    pub exit_code: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub lines: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub truncated: Option<bool>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Envelope {
@@ -132,7 +155,55 @@ pub struct Response {
     pub version: u16,
     pub reply: Option<Reply>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<ErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_id: Option<String>,
 }
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    Usage,
+    NotFound,
+    Conflict,
+    WorkspaceBusy,
+    DaemonUnavailable,
+    RequestTimeout,
+}
+
+#[derive(Debug)]
+pub struct CommandError {
+    pub code: ErrorCode,
+    pub message: String,
+    pub existing_id: Option<String>,
+}
+
+impl CommandError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            existing_id: None,
+        }
+    }
+
+    pub fn workspace_conflict(message: impl Into<String>, existing_id: String) -> Self {
+        Self {
+            existing_id: Some(existing_id),
+            ..Self::new(ErrorCode::Conflict, message)
+        }
+    }
+}
+
+impl std::fmt::Display for CommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CommandError {}
+
 impl Response {
     pub fn new(result: Result<Reply>) -> Self {
         match result {
@@ -140,17 +211,31 @@ impl Response {
                 version: VERSION,
                 reply: Some(reply),
                 error: None,
+                error_code: None,
+                existing_id: None,
             },
             Err(e) => Self {
                 version: VERSION,
                 reply: None,
                 error: Some(e.to_string()),
+                error_code: e.downcast_ref::<CommandError>().map(|e| e.code),
+                existing_id: e
+                    .downcast_ref::<CommandError>()
+                    .and_then(|e| e.existing_id.clone()),
             },
         }
     }
     pub fn result(self) -> Result<Reply> {
         ensure!(self.version == VERSION, "incompatible daemon protocol");
         if let Some(e) = self.error {
+            if let Some(code) = self.error_code {
+                return Err(CommandError {
+                    code,
+                    message: e,
+                    existing_id: self.existing_id,
+                }
+                .into());
+            }
             bail!("{e}")
         }
         self.reply.context("empty daemon response")
@@ -216,9 +301,12 @@ pub async fn connect(home: &Path) -> Result<Connection> {
 }
 pub async fn call(home: &Path, request: Request) -> Result<Reply> {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        let mut s = connect(home)
-            .await
-            .context("cannot connect to wmuxd; start the Rust daemon first")?;
+        let mut s = connect(home).await.map_err(|e| {
+            CommandError::new(
+                ErrorCode::DaemonUnavailable,
+                format!("cannot connect to wmuxd; start the Rust daemon first: {e:#}"),
+            )
+        })?;
         write(
             &mut s,
             &Envelope {
@@ -230,7 +318,7 @@ pub async fn call(home: &Path, request: Request) -> Result<Reply> {
         read::<_, Response>(&mut s).await?.result()
     })
     .await
-    .context("daemon request timed out")?
+    .map_err(|_| CommandError::new(ErrorCode::RequestTimeout, "daemon request timed out"))?
 }
 
 /// A command stream owns any workspaces it modifies until the stream closes.
@@ -297,7 +385,9 @@ mod tests {
             Response {
                 version: 99,
                 reply: Some(Reply::Ok),
-                error: None
+                error: None,
+                error_code: None,
+                existing_id: None,
             }
             .result()
             .is_err()

@@ -1,21 +1,80 @@
 # CLI reference
 
 Run wmux --help and wmux <command> --help for exact options. Global --home selects
-the Rust state directory; --json provides stable structured state for list,
-pane list, task list and approvals.
+the Rust state directory. The Rust commands `list`, `status`, `pane list`,
+`task list`, `approvals`, `new --detach`, `workspace ensure`, `agent spawn`,
+`pane read`, `pane wait`, `pane close`, and `kill-session` support `--json`.
+These invocations return one JSON value on stdout and send diagnostics to
+stderr. Help and version output use their usual text format.
+
+```text
+wmux new my-project --detach --json
+wmux agent spawn codex --workspace my-project --json
+wmux pane list --workspace my-project --json
+```
+
+Detached creation returns `{"workspace_id":"..."}`. Agent spawn returns
+`{"workspace_id":"...","pane_id":"...","agent":"codex"}`. These IDs can be
+passed to subsequent commands. Each successful spawn creates a new pane.
+After a request timeout, inspect the workspace before repeating a launch,
+since the daemon may have applied the request.
+
+Use `wmux workspace ensure NAME --cwd PATH --json [-- EXECUTABLE ARGS...]`
+when a workspace launch may be retried. It returns
+`{"workspace_id":"...","created":true}` on creation and the same ID with
+`"created":false` on reuse. Relative paths resolve from the caller's working
+directory. Reuse requires the same canonical directory and exact command
+arguments, including whether the command was omitted. Reuse leaves the
+workspace's panes and process state as they are, even after a daemon restart.
+A conflicting workspace returns `existing_id`. Workspaces saved before
+launch arguments were recorded also return a conflict.
+
+JSON failures return an `error` code and a human-readable `message`.
+
+| Exit | Error | Meaning |
+| --- | --- | --- |
+| 0 | | Success |
+| 1 | `failed` | Other failure |
+| 2 | `usage` | Invalid arguments or unsupported JSON mode |
+| 3 | `not_found` | The selected workspace, pane, or retained screen is unavailable |
+| 5 | `conflict` | A workspace already exists with that name |
+| 6 | `workspace_busy` | Another client owns the workspace write lease |
+| 7 | `daemon_unavailable` | The CLI could not connect to or start the daemon |
+| 8 | `request_timeout` | The daemon request or pane wait timed out |
+
+`wmux pane read PANE_ID --lines 40 --json` returns terminal rows from the
+active buffer, including retained scrollback. It skips trailing blank screen
+rows and accepts 1–200 lines. The `truncated` field indicates that older retained
+rows were omitted. Exited panes can be read while the daemon retains their
+screens.
+
+`wmux pane wait PANE_ID --timeout 30 --json` waits up to the given number of
+seconds for the pane to leave its running state. The CLI exits zero when it
+observes a terminal state. Check `state` and `exit_code` for the child outcome.
+`exit_code` is null when the child's exit status is unavailable. A wait timeout
+leaves the pane running.
+
+`wmux pane close --workspace WORKSPACE --pane PANE_ID --dry-run --json` and
+`wmux kill-session WORKSPACE --dry-run --json` return the action, workspace ID,
+and affected pane IDs from the current snapshot. The preview does not acquire
+a write lease. Use `--force` to execute either command in JSON mode or with
+piped input. Normal workspace write-lease checks apply during execution.
 
 ```text
 wmux [new NAME --cwd PATH --detach -- EXECUTABLE ARGS...]
+wmux workspace ensure NAME [--cwd PATH] [-- EXECUTABLE ARGS...]
 wmux attach [WORKSPACE] [--read-only]
 wmux list | status | doctor | config
-wmux kill-session WORKSPACE [--force]
+wmux kill-session WORKSPACE [--force | --dry-run]
 wmux daemon start | stop --force
 wmux update [--release TAG] [--kill-sessions]
 wmux update --repo PATH [--no-pull] [--kill-sessions]
 wmux update --bin-dir PATH [--kill-sessions]
 wmux pane list [-w WORKSPACE]
+wmux pane read PANE_ID [--lines COUNT]
+wmux pane wait PANE_ID [--timeout SECONDS]
 wmux pane split-horizontal|split-vertical [-w WORKSPACE] [--pane ID] [-- COMMAND...]
-wmux pane close [-w WORKSPACE] [--pane ID] --force
+wmux pane close [-w WORKSPACE] [--pane ID] [--force | --dry-run]
 wmux pane zoom|layout [-w WORKSPACE]
 wmux pane focus PANE [-w WORKSPACE]
 wmux pane resize --pane ID COLS ROWS

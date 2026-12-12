@@ -655,6 +655,7 @@ mod tests {
         let mut s = Snapshot::default();
         let ids: Vec<String> = ["a", "b", "c", "d"].into_iter().map(String::from).collect();
         let mut w = Workspace {
+            initial_command: None,
             id: "w".into(),
             name: "real-workspace".into(),
             cwd: ".".into(),

@@ -4,6 +4,19 @@ WMUX runs ordinary shells without installed agents. Command adapters detect Code
 Claude Code, Gemini and Aider; configure custom command arrays under [agents].
 OS process status supplies exit codes. Terminal prose never marks a task complete.
 
+## Let Codex use wmux
+
+Put the Rust `wmux` and `wmuxd` binaries together and make `wmux` available in
+Codex's shell. To opt in for a project, append the
+[wmux instructions](../../integrations/rust/AGENTS.md.example) to its `AGENTS.md`
+and start a new Codex session in that project. The shell workflow also works
+for other agents that can run CLI commands.
+
+Ask Codex to create or reuse a named wmux workspace for the current directory,
+find and read its shell pane, and preview closing the workspace. It should report
+the workspace and pane IDs and the preview. [CLI reference](cli.md) documents
+the JSON results and exit codes.
+
 ## Official command hooks (opt-in)
 
 Run `wmux agent hook claude` or `wmux agent hook codex` from a supported
@@ -25,12 +38,16 @@ are redacted; arbitrary secrets embedded in free-form commands cannot always be
 recognized. No transcripts, environment dumps or raw hook payloads are logged.
 Set the provider timeout above WMUX's TTL (300 seconds by default).
 
-Contract references, checked 2026-11-17:
-[Claude hooks](https://code.claude.com/docs/en/hooks),
-[Codex hooks](https://developers.openai.com/codex/hooks).
+Merge selected entries from the [Codex template](../../integrations/rust/codex-hooks.example.json)
+into the existing user or trusted project `hooks.json`. Review and trust the
+entries in Codex with `/hooks`. Enable `PermissionRequest` when you want WMUX
+to present Codex's permission prompt. The shell workflow above works without hooks.
+[Codex hook reference](https://learn.chatgpt.com/docs/hooks)
+
+The [Claude hook reference](https://code.claude.com/docs/en/hooks) documents
+Claude's separate configuration.
 Real CLI/daemon contract tests exercise approval and rejection without paid
 provider calls. Full live provider/version validation remains a release gate.
-Do not overwrite existing hook files: merge selected entries after review.
 
 ## Other integrations
 

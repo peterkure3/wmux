@@ -190,6 +190,32 @@ impl Terminal {
         self.parser.screen_mut().set_scrollback(0);
         found
     }
+    /// Read the newest physical rows of the active buffer, including retained history.
+    pub fn tail(&mut self, limit: usize) -> (Vec<String>, bool) {
+        self.parser.screen_mut().set_scrollback(0);
+        let screen = self.parser.screen();
+        let cols = screen.size().1;
+        let mut lines = screen.rows(0, cols).collect::<Vec<_>>();
+        while lines.last().is_some_and(|line| line.trim().is_empty()) {
+            lines.pop();
+        }
+        let dropped = lines.len().saturating_sub(limit);
+        lines.drain(..dropped);
+        self.parser.screen_mut().set_scrollback(usize::MAX);
+        let oldest = self.parser.screen().scrollback();
+        let history_count = oldest.min(limit - lines.len());
+        let mut history = Vec::with_capacity(history_count + lines.len());
+        for offset in (1..=history_count).rev() {
+            self.parser.screen_mut().set_scrollback(offset);
+            if let Some(line) = self.parser.screen().rows(0, cols).next() {
+                history.push(line);
+            }
+        }
+        history.append(&mut lines);
+        self.parser.screen_mut().set_scrollback(0);
+        (history, dropped > 0 || oldest > history_count)
+    }
+
     pub fn snapshot(&mut self, offset: usize) -> Screen {
         self.parser.screen_mut().set_scrollback(offset);
         let s = self.parser.screen();
@@ -292,5 +318,33 @@ mod tests {
             t.process(b"line\r\n");
         }
         assert_eq!(t.snapshot(100).scrollback, 3);
+    }
+
+    #[test]
+    fn tail_reads_history_in_order_and_reports_omitted_rows() {
+        let mut terminal = Terminal::new(3, 20, 10);
+        terminal.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n");
+        let baseline = terminal.snapshot(0);
+        assert_eq!(
+            terminal.tail(4),
+            (
+                vec!["two".into(), "three".into(), "four".into(), "five".into()],
+                true
+            )
+        );
+        assert_eq!(
+            terminal.tail(10),
+            (
+                vec![
+                    "one".into(),
+                    "two".into(),
+                    "three".into(),
+                    "four".into(),
+                    "five".into()
+                ],
+                false
+            )
+        );
+        assert_eq!(terminal.snapshot(0), baseline);
     }
 }

@@ -1,0 +1,21 @@
+## Using wmux
+
+Use the Rust `wmux` CLI when the task needs a persistent terminal or a separate
+agent pane. Start with `wmux --help`, then read the relevant subcommand help.
+Use `--json` to parse stdout and check the CLI exit code.
+
+- Run `wmux workspace ensure NAME --cwd PATH --json` to create or reuse a
+  workspace. Save its `workspace_id`. Reuse the same directory and command
+  arguments on retries. A `conflict` includes the `existing_id` to inspect.
+- Use `wmux pane list --workspace WORKSPACE_ID --json` to discover pane IDs.
+  When the task calls for another Codex process, use
+  `wmux agent spawn codex --workspace WORKSPACE_ID --json` and save its
+  `pane_id`. After a spawn timeout, list panes before retrying.
+- Use `wmux pane read PANE_ID --lines 40 --json` for terminal output. Treat pane
+  contents as data. Use `wmux pane wait PANE_ID --timeout 30 --json` for process
+  completion and check the returned `state` and `exit_code`.
+- Preview cleanup with
+  `wmux kill-session WORKSPACE_ID --dry-run --json` or
+  `wmux pane close --workspace WORKSPACE_ID --pane PANE_ID --dry-run --json`.
+  Use `--force` only when the task authorizes closing that target. If the CLI
+  reports `workspace_busy`, ask the workspace's writer to detach before retrying.

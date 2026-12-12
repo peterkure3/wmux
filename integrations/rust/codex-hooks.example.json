@@ -33,17 +33,6 @@
         ]
       }
     ],
-    "Notification": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "wmux agent hook codex",
-            "timeout": 15
-          }
-        ]
-      }
-    ],
     "PermissionRequest": [
       {
         "hooks": [

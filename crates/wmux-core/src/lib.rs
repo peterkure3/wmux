@@ -52,6 +52,8 @@ pub struct Workspace {
     pub id: Id,
     pub name: String,
     pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_command: Option<Vec<String>>,
     pub panes: BTreeMap<Id, Pane>,
     pub layout: Option<layout::Node>,
     pub focused: Option<Id>,

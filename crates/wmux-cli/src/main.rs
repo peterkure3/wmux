@@ -12,11 +12,13 @@ use std::{
     time::Duration,
 };
 use wmux_core::{
-    AgentActivity,
+    AgentActivity, ProcessState,
     config::{Config, home},
     layout::Axis,
 };
-use wmux_ipc::{Reply, Request, Snapshot};
+use wmux_ipc::{
+    CommandError, ErrorCode, MAX_PANE_READ_LINES, PaneInspection, Reply, Request, Snapshot,
+};
 
 #[derive(Parser)]
 #[command(
@@ -31,7 +33,7 @@ struct Cli {
         help = "Select an isolated state/config directory"
     )]
     home: Option<PathBuf>,
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help = "Emit JSON for supported commands")]
     json: bool,
     #[command(subcommand)]
     command: Option<Command>,
@@ -40,6 +42,8 @@ struct Cli {
 enum Command {
     /// Download and install the latest native binaries from GitHub Releases.
     Update(update::Options),
+    /// Create a workspace. Use --detach for non-interactive operation.
+    #[command(after_help = "Example: wmux new my-project --detach --json")]
     New {
         name: String,
         #[arg(long, default_value = ".")]
@@ -48,6 +52,11 @@ enum Command {
         detach: bool,
         #[arg(last = true)]
         command: Vec<String>,
+    },
+    /// Manage workspaces without attaching to the terminal UI.
+    Workspace {
+        #[command(subcommand)]
+        command: WorkspaceCommand,
     },
     Attach {
         workspace: Option<String>,
@@ -58,8 +67,11 @@ enum Command {
     List,
     KillSession {
         workspace: String,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "dry_run")]
         force: bool,
+        /// Preview the workspace and panes that would be removed.
+        #[arg(long)]
+        dry_run: bool,
     },
     Pane {
         #[command(subcommand)]
@@ -114,6 +126,18 @@ enum Command {
     },
 }
 #[derive(Subcommand)]
+enum WorkspaceCommand {
+    /// Create a workspace or return the matching workspace's existing ID.
+    #[command(after_help = "Example: wmux workspace ensure my-project --cwd . --json")]
+    Ensure {
+        name: String,
+        #[arg(long, default_value = ".")]
+        cwd: String,
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+}
+#[derive(Subcommand)]
 enum DaemonCommand {
     Start,
     Stop {
@@ -126,6 +150,21 @@ enum PaneCommand {
     List {
         #[arg(short, long)]
         workspace: Option<String>,
+    },
+    /// Read the most recent retained terminal rows for a pane.
+    #[command(after_help = "Example: wmux pane read PANE_ID --lines 30 --json")]
+    Read {
+        pane: String,
+        #[arg(long, default_value_t = 40, value_parser = clap::value_parser!(u16).range(1..=i64::from(MAX_PANE_READ_LINES)))]
+        lines: u16,
+    },
+    /// Wait for the pane to leave its running state.
+    #[command(after_help = "Example: wmux pane wait PANE_ID --timeout 30 --json")]
+    Wait {
+        pane: String,
+        /// Maximum wait in seconds.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        timeout: u64,
     },
     SplitHorizontal {
         #[arg(short, long)]
@@ -148,8 +187,11 @@ enum PaneCommand {
         workspace: Option<String>,
         #[arg(long)]
         pane: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "dry_run")]
         force: bool,
+        /// Preview the pane that would be removed.
+        #[arg(long)]
+        dry_run: bool,
     },
     Zoom {
         #[arg(short, long)]
@@ -213,6 +255,8 @@ enum AgentCommand {
         #[arg(long, default_value_t = 300)]
         ttl: u64,
     },
+    /// Launch an agent in a new pane and return its ID.
+    #[command(after_help = "Example: wmux agent spawn codex --workspace my-project --json")]
     Spawn {
         name: String,
         #[arg(short, long)]
@@ -289,13 +333,16 @@ async fn snapshot(home: &Path) -> Result<Snapshot> {
 }
 fn workspace(s: &Snapshot, selector: Option<String>) -> Result<String> {
     if let Some(name) = selector {
+        if s.state.workspaces.contains_key(&name) {
+            return Ok(name);
+        }
         return s
             .state
             .workspaces
             .values()
-            .find(|w| w.id == name || w.name == name)
+            .find(|w| w.name == name)
             .map(|w| w.id.clone())
-            .context("workspace not found");
+            .ok_or_else(|| CommandError::new(ErrorCode::NotFound, "workspace not found").into());
     }
     if let Ok(pane) = std::env::var("WMUX_PANE_ID")
         && let Some(w) = s
@@ -307,8 +354,15 @@ fn workspace(s: &Snapshot, selector: Option<String>) -> Result<String> {
         return Ok(w.id.clone());
     }
     ensure!(
+        !s.state.workspaces.is_empty(),
+        CommandError::new(
+            ErrorCode::NotFound,
+            "no workspaces; create one with wmux new NAME --detach"
+        )
+    );
+    ensure!(
         s.state.workspaces.len() == 1,
-        "select a workspace with --workspace (or create one with wmux new)"
+        CommandError::new(ErrorCode::Usage, "select a workspace with --workspace")
     );
     s.state
         .workspaces
@@ -321,7 +375,7 @@ fn pane(s: &Snapshot, w: &str, selected: Option<String>) -> Result<String> {
     if let Some(id) = selected {
         ensure!(
             s.state.workspaces[w].panes.contains_key(&id),
-            "pane not found"
+            CommandError::new(ErrorCode::NotFound, "pane not found")
         );
         return Ok(id);
     }
@@ -350,6 +404,64 @@ fn confirm(force: bool, message: &str) -> Result<()> {
     ensure!(answer.trim().eq_ignore_ascii_case("y"), "cancelled");
     Ok(())
 }
+fn confirm_close(json: bool, force: bool, message: &str) -> Result<()> {
+    ensure!(
+        force || (!json && std::io::stdin().is_terminal()),
+        CommandError::new(
+            ErrorCode::Usage,
+            "pass --force to confirm or --dry-run to preview"
+        )
+    );
+    confirm(force, message)
+}
+
+fn close_preview(json: bool, action: &str, workspace: &str, panes: Vec<&str>) {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "dry_run": true, "action": action, "workspace_id": workspace, "pane_ids": panes,
+            })
+        );
+    } else {
+        println!("Would {action} in workspace {workspace}");
+        for pane in panes {
+            println!("{pane}");
+        }
+    }
+}
+
+async fn inspect_pane(home: &Path, pane: &str, lines: Option<u16>) -> Result<PaneInspection> {
+    match wmux_ipc::call(
+        home,
+        Request::InspectPane {
+            pane: pane.into(),
+            lines,
+        },
+    )
+    .await?
+    {
+        Reply::PaneInspection(inspection) => Ok(inspection),
+        _ => bail!("invalid pane inspection response"),
+    }
+}
+
+async fn wait_for_pane(home: &Path, pane: &str, timeout: u64) -> Result<PaneInspection> {
+    tokio::time::timeout(Duration::from_secs(timeout), async {
+        loop {
+            let inspection = inspect_pane(home, pane, None).await?;
+            if !matches!(
+                inspection.state,
+                ProcessState::Starting | ProcessState::Running
+            ) {
+                return Ok(inspection);
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .map_err(|_| CommandError::new(ErrorCode::RequestTimeout, "timed out waiting for pane exit"))?
+}
 async fn start(home: &Path) -> Result<()> {
     if matches!(wmux_ipc::call(home, Request::Ping).await, Ok(Reply::Pong)) {
         return Ok(());
@@ -361,9 +473,31 @@ async fn start(home: &Path) -> Result<()> {
         "wmuxd must be installed alongside wmux"
     );
     wmux_security::private_dir(home)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(home.join("startup.lock"))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => break,
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "daemon startup lock timed out"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if matches!(wmux_ipc::call(home, Request::Ping).await, Ok(Reply::Pong)) {
+        return Ok(());
+    }
     let logpath = home.join("daemon.log");
     let mut child = background::spawn(&executable, home).context("cannot start daemon")?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while tokio::time::Instant::now() < deadline {
         if matches!(wmux_ipc::call(home, Request::Ping).await, Ok(Reply::Pong)) {
             eprintln!("wmux: wmuxd started in background");
@@ -377,6 +511,37 @@ async fn start(home: &Path) -> Result<()> {
     bail!("daemon did not become ready; inspect {}", logpath.display())
 }
 async fn execute(cli: Cli) -> Result<()> {
+    if cli.json {
+        ensure!(
+            matches!(
+                cli.command,
+                Some(
+                    Command::New { detach: true, .. }
+                        | Command::List
+                        | Command::Status
+                        | Command::Approvals
+                        | Command::Workspace { .. }
+                        | Command::KillSession { .. }
+                        | Command::Pane {
+                            command: PaneCommand::List { .. }
+                                | PaneCommand::Read { .. }
+                                | PaneCommand::Wait { .. }
+                                | PaneCommand::Close { .. }
+                        }
+                        | Command::Agent {
+                            command: AgentCommand::Spawn { .. }
+                        }
+                        | Command::Task {
+                            command: TaskCommand::List
+                        }
+                )
+            ),
+            CommandError::new(
+                ErrorCode::Usage,
+                "--json is unsupported for this invocation; workspace creation requires --detach"
+            )
+        );
+    }
     let home = cli.home.unwrap_or_else(home);
     // Resolve early so daemon and clients hash identical paths on Windows.
     let home = if home.is_absolute() {
@@ -483,14 +648,48 @@ async fn execute(cli: Cli) -> Result<()> {
             detach,
             command,
         }) => {
-            start(&home).await?;
-            let result = wmux_ipc::call(&home, Request::New { name, cwd, command }).await?;
-            if let Reply::Created(id) = result {
-                if detach {
-                    println!("{id}");
-                } else {
-                    wmux_tui::run(home, config, Some(id), false).await?;
-                }
+            start(&home)
+                .await
+                .map_err(|e| CommandError::new(ErrorCode::DaemonUnavailable, format!("{e:#}")))?;
+            let Reply::Created(id) =
+                wmux_ipc::call(&home, Request::New { name, cwd, command }).await?
+            else {
+                bail!("invalid workspace creation response");
+            };
+            if cli.json {
+                println!("{}", serde_json::json!({"workspace_id": id}));
+            } else if detach {
+                println!("{id}");
+            } else {
+                wmux_tui::run(home, config, Some(id), false).await?;
+            }
+        }
+        Some(Command::Workspace {
+            command: WorkspaceCommand::Ensure { name, cwd, command },
+        }) => {
+            let cwd = std::path::absolute(&cwd)?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| {
+                    CommandError::new(ErrorCode::Usage, "workspace directory must be UTF-8")
+                })?;
+            start(&home)
+                .await
+                .map_err(|e| CommandError::new(ErrorCode::DaemonUnavailable, format!("{e:#}")))?;
+            let Reply::WorkspaceEnsured {
+                workspace_id,
+                created,
+            } = wmux_ipc::call(&home, Request::EnsureWorkspace { name, cwd, command }).await?
+            else {
+                bail!("invalid workspace ensure response");
+            };
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({"workspace_id": workspace_id, "created": created})
+                );
+            } else {
+                println!("{workspace_id}");
             }
         }
         Some(Command::Attach {
@@ -519,9 +718,46 @@ async fn execute(cli: Cli) -> Result<()> {
                 }
             }
         }
-        Some(Command::KillSession { workspace, force }) => {
-            confirm(force, "Terminate every pane in this workspace?")?;
-            wmux_ipc::call(&home, Request::Kill { workspace }).await?;
+        Some(Command::KillSession {
+            workspace: selected,
+            force,
+            dry_run,
+        }) => {
+            if dry_run || cli.json {
+                let s = snapshot(&home).await?;
+                let id = workspace(&s, Some(selected))?;
+                if dry_run {
+                    close_preview(
+                        cli.json,
+                        "kill_session",
+                        &id,
+                        s.state.workspaces[&id]
+                            .panes
+                            .keys()
+                            .map(String::as_str)
+                            .collect(),
+                    );
+                } else {
+                    confirm_close(cli.json, force, "Terminate every pane in this workspace?")?;
+                    wmux_ipc::call(
+                        &home,
+                        Request::Kill {
+                            workspace: id.clone(),
+                        },
+                    )
+                    .await?;
+                    println!("{}", serde_json::json!({"workspace_id": id}));
+                }
+            } else {
+                confirm_close(false, force, "Terminate every pane in this workspace?")?;
+                wmux_ipc::call(
+                    &home,
+                    Request::Kill {
+                        workspace: selected,
+                    },
+                )
+                .await?;
+            }
         }
         Some(Command::Approval { command }) => approval::run(&home, command).await?,
         Some(Command::Approvals) => {
@@ -542,6 +778,30 @@ async fn execute(cli: Cli) -> Result<()> {
                         a.title
                     );
                 }
+            }
+        }
+        Some(Command::Pane {
+            command: PaneCommand::Read { pane, lines },
+        }) => {
+            let output = inspect_pane(&home, &pane, Some(lines)).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&output)?);
+            } else if let Some(lines) = output.lines {
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+        }
+        Some(Command::Pane {
+            command: PaneCommand::Wait { pane, timeout },
+        }) => {
+            let output = wait_for_pane(&home, &pane, timeout).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&output)?);
+            } else if let Some(code) = output.exit_code {
+                println!("{:?}\t{code}", output.state);
+            } else {
+                println!("{:?}", output.state);
             }
         }
         Some(Command::Pane { command }) => {
@@ -589,14 +849,32 @@ async fn execute(cli: Cli) -> Result<()> {
                     workspace: selected,
                     pane: selected_pane,
                     force,
+                    dry_run,
                 } => {
                     let w = workspace(&s, selected)?;
-                    confirm(force, "Terminate this pane process?")?;
-                    Request::Close {
-                        pane: pane(&s, &w, selected_pane)?,
-                        workspace: w,
+                    let pane = pane(&s, &w, selected_pane)?;
+                    if dry_run {
+                        close_preview(cli.json, "close_pane", &w, vec![&pane]);
+                    } else {
+                        confirm_close(cli.json, force, "Terminate this pane process?")?;
+                        wmux_ipc::call(
+                            &home,
+                            Request::Close {
+                                pane: pane.clone(),
+                                workspace: w.clone(),
+                            },
+                        )
+                        .await?;
+                        if cli.json {
+                            println!(
+                                "{}",
+                                serde_json::json!({"workspace_id": w, "pane_id": pane})
+                            );
+                        }
                     }
+                    return Ok(());
                 }
+                PaneCommand::Read { .. } | PaneCommand::Wait { .. } => unreachable!(),
                 PaneCommand::Zoom {
                     workspace: selected,
                 } => Request::Zoom {
@@ -719,18 +997,26 @@ async fn execute(cli: Cli) -> Result<()> {
             } => {
                 let s = snapshot(&home).await?;
                 let w = workspace(&s, selected)?;
-                if let Reply::Created(id) = wmux_ipc::call(
+                let Reply::Created(id) = wmux_ipc::call(
                     &home,
                     Request::Split {
-                        workspace: w,
+                        workspace: w.clone(),
                         pane: None,
                         axis: Axis::Columns,
                         command: vec![],
-                        agent: Some(name),
+                        agent: Some(name.clone()),
                     },
                 )
                 .await?
-                {
+                else {
+                    bail!("invalid agent spawn response");
+                };
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"workspace_id": w, "pane_id": id, "agent": name})
+                    );
+                } else {
                     println!("{id}");
                 }
             }
@@ -986,9 +1272,49 @@ async fn main() {
             std::process::exit(1);
         }
     }
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let json = args
+                .iter()
+                .take_while(|arg| *arg != "--")
+                .any(|arg| arg == "--json");
+            if json && error.use_stderr() {
+                println!(
+                    "{}",
+                    serde_json::json!({"error": ErrorCode::Usage, "message": error.to_string()})
+                );
+            }
+            error.exit()
+        }
+    };
+    let json = cli.json;
     if let Err(e) = execute(cli).await {
         eprintln!("wmux: {e:#}");
-        std::process::exit(1);
+        let code = e.downcast_ref::<CommandError>().map(|error| error.code);
+        if json {
+            let error = code.map_or_else(
+                || serde_json::json!("failed"),
+                |code| serde_json::json!(code),
+            );
+            let mut response = serde_json::json!({"error": error, "message": format!("{e:#}")});
+            if let Some(id) = e
+                .downcast_ref::<CommandError>()
+                .and_then(|error| error.existing_id.as_ref())
+            {
+                response["existing_id"] = serde_json::json!(id);
+            }
+            println!("{response}");
+        }
+        let status = match code {
+            Some(ErrorCode::Usage) => 2,
+            Some(ErrorCode::NotFound) => 3,
+            Some(ErrorCode::Conflict) => 5,
+            Some(ErrorCode::WorkspaceBusy) => 6,
+            Some(ErrorCode::DaemonUnavailable) => 7,
+            Some(ErrorCode::RequestTimeout) => 8,
+            None => 1,
+        };
+        std::process::exit(if json { status } else { 1 });
     }
 }

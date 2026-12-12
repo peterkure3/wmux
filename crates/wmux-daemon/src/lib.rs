@@ -6,7 +6,9 @@ use wmux_core::{
     layout::{Axis, Node},
     *,
 };
-use wmux_ipc::{Reply, Request, Snapshot};
+use wmux_ipc::{
+    CommandError, ErrorCode, MAX_PANE_READ_LINES, PaneInspection, Reply, Request, Snapshot,
+};
 use wmux_terminal::Terminal;
 
 struct Live {
@@ -66,7 +68,7 @@ impl Actor {
             .values()
             .find(|w| w.name == selector)
             .map(|w| w.id.clone())
-            .context("workspace not found")
+            .ok_or_else(|| CommandError::new(ErrorCode::NotFound, "workspace not found").into())
     }
     fn pane_workspace(&self, pane: &str) -> Result<String> {
         self.state
@@ -74,7 +76,7 @@ impl Actor {
             .values()
             .find(|w| w.panes.contains_key(pane))
             .map(|w| w.id.clone())
-            .context("pane not found")
+            .ok_or_else(|| CommandError::new(ErrorCode::NotFound, "pane not found").into())
     }
     fn changed(&mut self) {
         self.revision = self.revision.wrapping_add(1);
@@ -120,6 +122,7 @@ impl Actor {
         agent: Option<String>,
         axis: Axis,
         target: Option<String>,
+        persist: bool,
     ) -> Result<String> {
         ensure!(
             self.live.len() < self.config.max_panes,
@@ -198,7 +201,7 @@ impl Actor {
                 rows: 24,
             },
         );
-        if let Err(e) = self.save() {
+        if persist && let Err(e) = self.save() {
             self.retire(&pane);
             let w = self.state.workspaces.get_mut(workspace).unwrap();
             w.panes.remove(&pane);
@@ -206,7 +209,9 @@ impl Actor {
             w.focused = w.layout.as_ref().and_then(|n| n.leaves().first().cloned());
             return Err(e);
         }
-        self.changed();
+        if persist {
+            self.changed();
+        }
         Ok(pane)
     }
     fn close(&mut self, workspace: &str, pane: &str) -> Result<()> {
@@ -261,7 +266,10 @@ impl Actor {
             if let Some(owner) = self.owners.get(&workspace) {
                 ensure!(
                     Some(owner.as_str()) == client,
-                    "workspace controlled by another client; attach with --read-only or detach its writer"
+                    CommandError::new(
+                        ErrorCode::WorkspaceBusy,
+                        "workspace controlled by another client; attach with --read-only or detach its writer"
+                    )
                 );
             } else if let Some(client) = client {
                 self.owners.insert(workspace, client.into());
@@ -304,21 +312,69 @@ impl Actor {
                 }));
             }
             Request::Subscribe => bail!("Subscribe requires a streaming connection"),
-            Request::New { name, cwd, command } => {
+            Request::InspectPane { pane, lines } => {
+                let workspace = self.pane_workspace(&pane)?;
+                let metadata = &self.state.workspaces[&workspace].panes[&pane];
+                let (lines, truncated) = if let Some(limit) = lines {
+                    ensure!(
+                        (1..=MAX_PANE_READ_LINES).contains(&limit),
+                        CommandError::new(
+                            ErrorCode::Usage,
+                            "pane read lines must be between 1 and 200"
+                        )
+                    );
+                    let live = self.live.get_mut(&pane).ok_or_else(|| {
+                        CommandError::new(ErrorCode::NotFound, "pane screen is unavailable")
+                    })?;
+                    let (lines, truncated) = live.terminal.tail(usize::from(limit));
+                    (Some(lines), Some(truncated))
+                } else {
+                    (None, None)
+                };
+                return Ok(Reply::PaneInspection(PaneInspection {
+                    workspace_id: workspace,
+                    pane_id: pane,
+                    state: metadata.state.clone(),
+                    exit_code: metadata.exit_code,
+                    lines,
+                    truncated,
+                }));
+            }
+            request @ (Request::New { .. } | Request::EnsureWorkspace { .. }) => {
+                let (name, cwd, command, ensure_workspace) = match request {
+                    Request::New { name, cwd, command } => (name, cwd, command, false),
+                    Request::EnsureWorkspace { name, cwd, command } => (name, cwd, command, true),
+                    _ => unreachable!(),
+                };
                 ensure!(
                     !name.trim().is_empty()
                         && name.chars().count() <= 100
                         && !name.chars().any(char::is_control),
-                    "invalid workspace name"
-                );
-                ensure!(self.state.workspaces.len() < 100, "workspace limit reached");
-                ensure!(
-                    !self.state.workspaces.values().any(|w| w.name == name),
-                    "workspace already exists"
+                    CommandError::new(ErrorCode::Usage, "invalid workspace name")
                 );
                 let cwd = wmux_core::paths::shell_path(
                     &std::fs::canonicalize(cwd).context("invalid workspace directory")?,
                 );
+                if let Some(w) = self.state.workspaces.values().find(|w| w.name == name) {
+                    if ensure_workspace
+                        && w.cwd == cwd
+                        && w.initial_command.as_ref() == Some(&command)
+                    {
+                        return Ok(Reply::WorkspaceEnsured {
+                            workspace_id: w.id.clone(),
+                            created: false,
+                        });
+                    }
+                    let message = if !ensure_workspace {
+                        "workspace already exists; use wmux list --json to inspect it"
+                    } else if w.initial_command.is_none() {
+                        "workspace already exists without recorded launch arguments"
+                    } else {
+                        "workspace already exists with different launch arguments or directory"
+                    };
+                    return Err(CommandError::workspace_conflict(message, w.id.clone()).into());
+                }
+                ensure!(self.state.workspaces.len() < 100, "workspace limit reached");
                 let key = id();
                 self.state.workspaces.insert(
                     key.clone(),
@@ -326,44 +382,42 @@ impl Actor {
                         id: key.clone(),
                         name,
                         cwd,
+                        initial_command: Some(command.clone()),
                         panes: BTreeMap::new(),
                         layout: None,
                         focused: None,
                         zoomed: false,
                     },
                 );
-                if let Err(e) = self.spawn(&key, command, None, Axis::Columns, None) {
-                    self.state.workspaces.remove(&key);
-                    return Err(e);
-                }
-
                 let count = match self.config.default_layout.as_str() {
                     "grid" | "main-stack" => 4,
                     "columns" | "rows" => 2,
                     _ => 1,
                 };
-                for _ in 1..count {
-                    if let Err(e) = self.spawn(&key, Vec::new(), None, Axis::Columns, None) {
-                        let ids = self.state.workspaces[&key]
-                            .panes
-                            .keys()
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        for id in ids {
-                            self.retire(&id);
-                        }
-                        self.state.workspaces.remove(&key);
-                        self.save()?;
-                        self.changed();
-                        return Err(e);
+                let create = (|| {
+                    for command in std::iter::once(command).chain((1..count).map(|_| Vec::new())) {
+                        self.spawn(&key, command, None, Axis::Columns, None, false)?;
                     }
+                    let w = self.state.workspaces.get_mut(&key).unwrap();
+                    if let Some(n) = &w.layout {
+                        w.layout = Node::preset(&n.leaves(), &self.config.default_layout);
+                    }
+                    self.save()
+                })();
+                if let Err(error) = create {
+                    let workspace = self.state.workspaces.remove(&key).unwrap();
+                    for id in workspace.panes.keys() {
+                        self.retire(id);
+                    }
+                    return Err(error);
                 }
-                let w = self.state.workspaces.get_mut(&key).unwrap();
-                if let Some(n) = &w.layout {
-                    w.layout = Node::preset(&n.leaves(), &self.config.default_layout);
-                }
-                self.save()?;
                 self.changed();
+                if ensure_workspace {
+                    return Ok(Reply::WorkspaceEnsured {
+                        workspace_id: key,
+                        created: true,
+                    });
+                }
                 return Ok(Reply::Created(key));
             }
             Request::Split {
@@ -374,7 +428,9 @@ impl Actor {
                 agent,
             } => {
                 let w = self.workspace_id(&workspace)?;
-                return Ok(Reply::Created(self.spawn(&w, command, agent, axis, pane)?));
+                return Ok(Reply::Created(
+                    self.spawn(&w, command, agent, axis, pane, true)?,
+                ));
             }
             Request::Kill { workspace } => {
                 let w = self.workspace_id(&workspace)?;
